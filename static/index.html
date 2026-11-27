@@ -89,6 +89,15 @@
   .yt button.primary { margin-top: 12px; }
   .chip.yt-tag { color: var(--err); }
   tbody tr.disabled { cursor: default; }
+  .filelist { max-height: min(50vh, 560px); overflow: auto; border: 1px solid var(--border); border-radius: 7px; }
+  .filelist thead th { position: sticky; top: 0; z-index: 1; background: var(--panel); box-shadow: inset 0 -1px var(--border); }
+  .filelist tbody tr:last-child td { border-bottom: 0; }
+  tr.group td { background: var(--chip); font-weight: 600; }
+  tr.group:hover td { background: var(--row-hover); }
+  tr.group .caret { display: inline-block; width: 1em; color: var(--muted); transition: transform .15s; }
+  tr.group.open .caret { transform: rotate(90deg); }
+  tr.group .chip { font-weight: normal; margin-left: 6px; }
+  tr.child td.name { padding-left: 28px; }
   .toolbar input[type=search] { font: inherit; font-size: 13px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); width: 160px; }
 </style>
 </head>
@@ -140,13 +149,15 @@
         <div class="hint">영상은 input/, 음성은 audio/ 폴더에 저장됩니다</div>
         <div class="progress" id="upProg"><div></div></div>
       </div>
-      <table>
-        <thead><tr>
-          <th style="width:28px"><input type="checkbox" id="checkAll"></th>
-          <th>파일명</th><th>폴더</th><th>크기</th><th>결과</th>
-        </tr></thead>
-        <tbody id="files"></tbody>
-      </table>
+      <div class="filelist">
+        <table>
+          <thead><tr>
+            <th style="width:28px"><input type="checkbox" id="checkAll"></th>
+            <th>파일명</th><th>폴더</th><th>크기</th><th>결과</th>
+          </tr></thead>
+          <tbody id="files"></tbody>
+        </table>
+      </div>
     </div>
   </section>
 
@@ -243,24 +254,56 @@ async function loadFiles() {
   for (const k of [...state.selected]) if (!valid.has(k)) state.selected.delete(k);
   renderFiles();
 }
+// 하위 폴더(재생목록 등)는 접을 수 있는 그룹으로 묶는다. 펼친 폴더는 브라우저에 기억.
+const openGroups = new Set((() => { try { return JSON.parse(lsGet('openGroups') || '[]'); } catch { return []; } })());
+const saveOpenGroups = () => lsSet('openGroups', JSON.stringify([...openGroups]));
+const byName = new Intl.Collator('ko', { numeric: true }).compare;  // Lecture 2 < Lecture 10
+const groupOf = (f) => { const i = f.name.indexOf('/'); return i < 0 ? '' : f.name.slice(0, i); };
+function fileRow(f, child) {
+  const k = key(f);
+  const sel = f.selectable !== false;
+  const res = [
+    f.has_transcript ? `<button class="link" data-view="txt" data-stem="${esc(f.stem)}">전사본</button>` : '',
+    f.has_summary ? `<button class="link" data-view="md" data-stem="${esc(f.stem)}">요약</button>` : '',
+    captionChip(f.caption),
+  ].join('') || '<span class="chip">미변환</span>';
+  return `<tr data-key="${esc(k)}" class="${sel ? '' : 'disabled'} ${child ? 'child' : ''}">
+    <td><input type="checkbox" ${state.selected.has(k) ? 'checked' : ''} ${sel ? '' : 'disabled title="자막으로 만든 전사본은 원본 파일이 없어 다시 변환하려면 YouTube URL로 추가하세요"'}></td>
+    <td class="name">${child ? esc(f.name.slice(f.name.indexOf('/') + 1)) : fmtName(f.name)}</td>
+    <td><span class="chip ${f.folder === 'youtube' ? 'yt-tag' : ''}">${f.folder}/</span></td>
+    <td class="num">${f.size == null ? '' : fmtSize(f.size)}</td>
+    <td>${res}</td></tr>`;
+}
 function renderFiles() {
   const q = $('#filter').value.trim().toLowerCase();
-  const list = state.files.filter(f => !q || f.name.toLowerCase().includes(q));
-  $('#files').innerHTML = list.length ? list.map(f => {
-    const k = key(f);
-    const sel = f.selectable !== false;
-    const res = [
-      f.has_transcript ? `<button class="link" data-view="txt" data-stem="${esc(f.stem)}">전사본</button>` : '',
-      f.has_summary ? `<button class="link" data-view="md" data-stem="${esc(f.stem)}">요약</button>` : '',
-      captionChip(f.caption),
-    ].join('') || '<span class="chip">미변환</span>';
-    return `<tr data-key="${esc(k)}" class="${sel ? '' : 'disabled'}">
-      <td><input type="checkbox" ${state.selected.has(k) ? 'checked' : ''} ${sel ? '' : 'disabled title="자막으로 만든 전사본은 원본 파일이 없어 다시 변환하려면 YouTube URL로 추가하세요"'}></td>
-      <td class="name">${fmtName(f.name)}</td>
-      <td><span class="chip ${f.folder === 'youtube' ? 'yt-tag' : ''}">${f.folder}/</span></td>
-      <td class="num">${f.size == null ? '' : fmtSize(f.size)}</td>
-      <td>${res}</td></tr>`;
-  }).join('') : `<tr><td colspan="5" class="empty">${q ? '검색 결과 없음' : 'input/ 또는 audio/ 폴더에 파일이 없습니다'}</td></tr>`;
+  const list = state.files.filter(f => !q || f.name.toLowerCase().includes(q)).sort((a, b) => byName(a.name, b.name));
+  const groups = new Map();
+  for (const f of list) { const g = groupOf(f); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(f); }
+  let html = '';
+  for (const [g, files] of [...groups].filter(([g]) => g).sort((a, b) => byName(a[0], b[0]))) {
+    const open = openGroups.has(g) || !!q;  // 검색 중에는 결과가 있는 폴더를 펼쳐 보여 줌
+    const sels = files.filter(f => f.selectable !== false);
+    const nSel = sels.filter(f => state.selected.has(key(f))).length;
+    // 같은 이름의 오디오·전사본이 여러 행이어도 영상 단위로 센다
+    const stems = new Map(files.map(f => [f.stem, false]));
+    for (const f of files) if (f.has_transcript) stems.set(f.stem, true);
+    const nDone = [...stems.values()].filter(Boolean).length;
+    html += `<tr class="group ${open ? 'open' : ''}" data-group="${esc(g)}">
+      <td><input type="checkbox" data-group-check ${sels.length && nSel === sels.length ? 'checked' : ''} ${sels.length ? '' : 'disabled'}></td>
+      <td colspan="4"><span class="caret">▸</span> 📁 ${esc(g)}
+        <span class="chip ${nDone === stems.size ? 'ok' : ''}">${stems.size}개 · 전사 ${nDone}/${stems.size}</span>
+        ${nSel ? `<span class="chip run">${nSel}개 선택</span>` : ''}</td></tr>`;
+    if (open) html += files.map(f => fileRow(f, true)).join('');
+  }
+  html += (groups.get('') || []).map(f => fileRow(f, false)).join('');
+  $('#files').innerHTML = html || `<tr><td colspan="5" class="empty">${q ? '검색 결과 없음' : 'input/ 또는 audio/ 폴더에 파일이 없습니다'}</td></tr>`;
+  // 체크박스 일부만 선택된 폴더는 '부분 선택' 표시
+  for (const cb of $('#files').querySelectorAll('[data-group-check]')) {
+    const g = cb.closest('tr').dataset.group;
+    const sels = list.filter(f => groupOf(f) === g && f.selectable !== false);
+    const n = sels.filter(f => state.selected.has(key(f))).length;
+    cb.indeterminate = n > 0 && n < sels.length;
+  }
   // 자막으로 만든 YouTube 전사본은 선택 대상이 아님
   for (const f of state.files) if (f.selectable === false) state.selected.delete(key(f));
   const selectable = list.filter(f => f.selectable !== false);
@@ -275,6 +318,19 @@ function updSel() {
 $('#files').addEventListener('click', (e) => {
   const v = e.target.closest('[data-view]');
   if (v) { e.stopPropagation(); return openViewer(v.dataset.view, v.dataset.stem); }
+  const gr = e.target.closest('tr[data-group]');
+  if (gr) {
+    const g = gr.dataset.group;
+    if (e.target.matches('[data-group-check]')) {  // 폴더 체크박스: 폴더 안(검색 결과) 전체 선택/해제
+      const q = $('#filter').value.trim().toLowerCase();
+      for (const f of state.files) if (groupOf(f) === g && f.selectable !== false && (!q || f.name.toLowerCase().includes(q)))
+        e.target.checked ? state.selected.add(key(f)) : state.selected.delete(key(f));
+    } else {
+      openGroups.has(g) ? openGroups.delete(g) : openGroups.add(g);
+      saveOpenGroups();
+    }
+    return renderFiles();
+  }
   const tr = e.target.closest('tr[data-key]'); if (!tr || tr.classList.contains('disabled')) return;
   const k = tr.dataset.key;
   state.selected.has(k) ? state.selected.delete(k) : state.selected.add(k);
